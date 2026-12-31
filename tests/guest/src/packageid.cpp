@@ -37,6 +37,13 @@ static bool valid(const Info& info, bool packaged) {
     return false;
 }
 
+static bool missing(Attributes attributes, HANDLE token, const wchar_t* name, void* buf, ULONG len) {
+    USHORT bytes = static_cast<USHORT>(wcslen(name) * sizeof(wchar_t));
+    UNICODE_STRING attr{bytes, USHORT(bytes + sizeof(wchar_t)), const_cast<PWSTR>(name)};
+    ULONG used = 0xdeadbeef;
+    return attributes(token, &attr, 1, buf, len, &used) == LONG(0xc0000225);
+}
+
 static const wchar_t package[] = L"PocketNT.Sample_1.0.0.0_neutral__abcdefghijklm";
 
 int main(int argc, char** argv) {
@@ -56,6 +63,21 @@ int main(int argc, char** argv) {
     memset(data, 0, sizeof data);
     ok = !attributes(token, nullptr, 0, data, sizeof data, &used) && used == size && valid(*reinterpret_cast<Info*>(data), packaged);
     printf("all attributes %s\n", ok ? "ok" : "failed");
+    ok = missing(attributes, token, L"WP://SKUID", nullptr, 0) &&
+         missing(attributes, token, L"XBOX://LI", nullptr, 0) &&
+         missing(attributes, token, L"WIN://NONEXISTENT", nullptr, 0) &&
+         missing(attributes, token, L"WIN://NOALLAPPPKG", data, 108);
+    if (!packaged)
+        ok = ok && missing(attributes, token, L"WIN://SYSAPPID", nullptr, 0) &&
+             missing(attributes, token, L"WIN://PKG", data, 108);
+    printf("missing attributes %s\n", ok ? "ok" : "failed");
+    using Policy = LONG (WINAPI*)(HANDLE, ULONG*);
+    auto windowing = reinterpret_cast<Policy>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "AppPolicyGetWindowingModel"));
+    auto clr = reinterpret_cast<Policy>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "AppPolicyGetClrCompat"));
+    ULONG wm = 0, cc = 0;
+    ok = windowing && clr && !windowing(token, &wm) && !clr(token, &cc) &&
+         wm == 2u && cc == (packaged ? 3u : 1u);
+    printf("app policy %s\n", ok ? "ok" : "failed");
     HANDLE duplicate;
     if (!DuplicateToken(token, SecurityImpersonation, &duplicate)) return 1;
     memset(data, 0, sizeof data);

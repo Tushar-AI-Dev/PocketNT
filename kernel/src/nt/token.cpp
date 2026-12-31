@@ -738,15 +738,23 @@ static NTSTATUS security_attributes(const Token& token, u64 names, u32 count, u6
         all.push_back({u"WIN://PKG", {}, 3ull << 32 | 5});  // from the Store; a packaged program with full trust
     }
     if (!count) found = std::move(all);
-    for (u32 i = 0; i < count && !all.empty(); ++i) {
+    for (u32 i = 0; i < count; ++i) {
         const u64 at = names + 16 * i;
         if (!AddressSpace::get().readable(at, 16)) return st::ACCESS_VIOLATION;
         const u32 n = *gp<u16>(at);
         const u64 text = *gp<u64>(at + 8);
         if (n && !AddressSpace::get().readable(text, n)) return st::ACCESS_VIOLATION;
+        if (all.empty()) continue;
         const std::u16string asked = upcase(std::u16string(gp<char16_t>(text), n / 2));
         for (auto& a : all)
             if (a.name == asked) found.push_back(a);
+    }
+    if (count && found.empty()) {
+        if (ret) {
+            if (!AddressSpace::get().writable(reinterpret_cast<u64>(ret), sizeof(u32))) return st::ACCESS_VIOLATION;
+            *ret = 0;
+        }
+        return st::NOT_FOUND;
     }
     const u64 heads = 16, values = heads + 40 * found.size();  // {Version, Reserved, AttributeCount, Attribute pointer}
     u64 texts = values, n = values;
@@ -755,7 +763,10 @@ static NTSTATUS security_attributes(const Token& token, u64 names, u32 count, u6
         texts += size, n += size + a.name.size() * 2;
         for (auto& t : a.texts) n += t.size() * 2;
     }
-    if (ret) *ret = u32(n);
+    if (ret) {
+        if (!AddressSpace::get().writable(reinterpret_cast<u64>(ret), sizeof(u32))) return st::ACCESS_VIOLATION;
+        *ret = u32(n);
+    }
     if (len < n) return st::BUFFER_TOO_SMALL;
     if (!AddressSpace::get().writable(to, n)) return st::ACCESS_VIOLATION;
     std::memset(gp<void>(to), 0, n);
