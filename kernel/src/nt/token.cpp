@@ -232,10 +232,23 @@ u32 write_account_sid(u64 at, Account a) {
 
 // ---- opening ------------------------------------------------------------------------------
 
+// An executable below WindowsApps belongs to the package named by its first subdirectory:
+// Name_Version_Processor_Resource_Publisher. Use the image of the token's owner, not the caller.
+std::u16string package_name(const std::u16string& path) {
+    constexpr std::u16string_view marker = u"\\WINDOWSAPPS\\";
+    const size_t at = upcase(path).find(marker);
+    if (at == std::u16string::npos) return {};
+    const size_t start = at + marker.size(), end = path.find(u'\\', start);
+    if (end == std::u16string::npos) return {};
+    const auto full = path.substr(start, end - start);
+    return std::count(full.begin(), full.end(), u'_') == 4 ? full : std::u16string();
+}
+
 static NTSTATUS open_process_token(u64 h, u32 access, u64 out) {
     std::shared_ptr<Token> t;
     if (auto p = remote_process(h)) {
         t = make_token(p->cell ? p->cell->token : system_token_state(p->session));
+        t->package = package_name(p->image_path);
     } else {
         t = process_token();
     }
@@ -289,6 +302,8 @@ static void put_privileges(const Token& t, u64 at) {
         at += 12;
     }
 }
+
+static NTSTATUS security_attributes(const Token& token, u64 names, u32 count, u64 to, u32 len, u32* ret);
 
 NTSYS(NtQueryInformationToken) {
     NTSTATUS s;
@@ -437,7 +452,8 @@ NTSYS(NtQueryInformationToken) {
             std::memset(gp<void>(buf), 0, 16);
             return st::SUCCESS;
         }
-        case 33: case 34: case 39: {  // claims of the user and the device, security attributes: none
+        case 39: return security_attributes(*t, 0, 0, buf, len, ret);  // TokenSecurityAttributes
+        case 33: case 34: {  // claims of the user and the device: none
             if (!need(16)) return st::BUFFER_TOO_SMALL;
             std::memset(gp<void>(buf), 0, 16);
             *gp<u16>(buf) = 1;
@@ -707,37 +723,23 @@ NTSYS(NtAdjustPrivilegesToken) {
 
 NTSYS(NtAdjustGroupsToken) { return st::SUCCESS; }
 
-// The package that this program belongs to: the folder below WindowsApps that it is in has the package's full name,
-// Name_Version_Processor_Resource_Publisher. Empty: none.
-static const std::u16string& package_name() {
-    static const std::u16string name = [] {
-        const std::u16string& path = process().image_path;
-        const size_t at = upcase(path).find(u"\\WINDOWSAPPS\\");
-        if (at == std::u16string::npos) return std::u16string();
-        const std::u16string rest = path.substr(at + 13);
-        const std::u16string full = rest.substr(0, rest.find(u'\\'));
-        return full != rest && std::count(full.begin(), full.end(), u'_') == 4 ? full : std::u16string();
-    }();
-    return name;
-}
-
-// (TokenHandle, Attributes, NumberOfAttributes, Buffer, Length, ReturnLength), the answer is a TOKEN_SECURITY_ATTRIBUTES_INFORMATION.
+// Both token queries return TOKEN_SECURITY_ATTRIBUTES_INFORMATION. Only the named query filters the list.
 // The only attributes are those of a packaged program: WIN://SYSAPPID with the package's full name, the program's name in it and
 // the name of the package's family, and WIN://PKG with what kind of package it is.
-NTSYS(NtQuerySecurityAttributesToken) {
+static NTSTATUS security_attributes(const Token& token, u64 names, u32 count, u64 to, u32 len, u32* ret) {
     struct Attribute {
         std::u16string name;
         std::vector<std::u16string> texts;
         u64 number;
     };
     std::vector<Attribute> all, found;
-    if (const std::u16string& full = package_name(); !full.empty()) {
+    if (const auto& full = token.package; !full.empty()) {
         all.push_back({u"WIN://SYSAPPID", {full, u"App", full.substr(0, full.find(u'_')) + full.substr(full.rfind(u'_'))}, 0});
         all.push_back({u"WIN://PKG", {}, 3ull << 32 | 5});  // from the Store; a packaged program with full trust
     }
-    if (!c.arg32(2)) found = all;
-    for (u32 i = 0; i < c.arg32(2) && !all.empty(); ++i) {
-        const u64 at = c.arg(1) + 16 * i;
+    if (!count) found = std::move(all);
+    for (u32 i = 0; i < count && !all.empty(); ++i) {
+        const u64 at = names + 16 * i;
         if (!AddressSpace::get().readable(at, 16)) return st::ACCESS_VIOLATION;
         const u32 n = *gp<u16>(at);
         const u64 text = *gp<u64>(at + 8);
@@ -753,9 +755,9 @@ NTSYS(NtQuerySecurityAttributesToken) {
         texts += size, n += size + a.name.size() * 2;
         for (auto& t : a.texts) n += t.size() * 2;
     }
-    if (c.arg(5)) *gp<u32>(c.arg(5)) = u32(n);
-    if (c.arg32(4) < n) return st::BUFFER_TOO_SMALL;
-    const u64 to = c.arg(3);
+    if (ret) *ret = u32(n);
+    if (len < n) return st::BUFFER_TOO_SMALL;
+    if (!AddressSpace::get().writable(to, n)) return st::ACCESS_VIOLATION;
     std::memset(gp<void>(to), 0, n);
     *gp<u16>(to) = 1;
     *gp<u32>(to + 4) = u32(found.size());
@@ -779,6 +781,13 @@ NTSYS(NtQuerySecurityAttributesToken) {
         for (auto& t : a.texts) put(value, t), value += 16;
     }
     return st::SUCCESS;
+}
+
+NTSYS(NtQuerySecurityAttributesToken) {
+    NTSTATUS s;
+    auto t = token_of(c, c.arg(0), s);
+    if (!t) return s;
+    return security_attributes(*t, c.arg(1), c.arg32(2), c.arg(3), c.arg32(4), out_ptr<u32>(c.arg(5)));
 }
 
 // (Token, Class, Information, Length)
@@ -810,6 +819,7 @@ NTSYS(NtDuplicateToken) {
     auto t = token_of(c, c.arg(0), s);
     if (!t) return s;
     auto n = make_token(token_state(t.get()));
+    n->package = t->package;
     n->impersonation = c.arg32(4) == 2;
     // The level comes with OBJECT_ATTRIBUTES.SecurityQualityOfService.
     if (u64 qos = c.arg(2) ? *gp<u64>(c.arg(2) + 0x28) : 0) n->level = *gp<u32>(qos + 4) & 3;
@@ -823,6 +833,7 @@ NTSYS(NtFilterToken) {
     auto t = token_of(c, c.arg(0), s);
     if (!t) return s;
     auto n = make_token(token_state(t.get()));
+    n->package = t->package;
     const u32 flags = c.arg32(1);
     if (u64 off = c.arg(2))  // TOKEN_GROUPS. Of the groups only Administrators makes a difference here.
         for (u32 i = 0; i < *gp<u32>(off); ++i) {
@@ -846,7 +857,9 @@ NTSYS(NtCreateLowBoxToken) {
     NTSTATUS s;
     auto t = token_of(c, c.arg(1), s);
     if (!t) return s;
-    put_word(c.arg(0), handles().insert(make_token(token_state(t.get())), c.arg32(2), handle_attributes(c.arg(3))));
+    auto n = make_token(token_state(t.get()));
+    n->package = t->package;
+    put_word(c.arg(0), handles().insert(n, c.arg32(2), handle_attributes(c.arg(3))));
     return st::SUCCESS;
 }
 
