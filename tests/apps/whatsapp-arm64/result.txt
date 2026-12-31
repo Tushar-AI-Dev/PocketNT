@@ -1,0 +1,13 @@
+Ready
+Microsoft.Windows.ApplicationModel.WindowsAppRuntime.DeploymentInitializeOptions factory 00000000
+Microsoft.Windows.ApplicationModel.WindowsAppRuntime.DeploymentManager factory 00000000
+System.InvalidOperationException The process has no package identity.
+
+The process has no package identity.
+
+   at System.Environment.get_StackTrace()
+   at StartupHook.<Initialize>b__0(Object sender, FirstChanceExceptionEventArgs e)
+   at WinRT.ExceptionHelpers.<ThrowExceptionForHR>g__Throw|38_0(Int32 hr)
+   at ABI.Microsoft.Windows.ApplicationModel.WindowsAppRuntime.IDeploymentManagerStatics2Methods.Initialize(IObjectReference _obj, DeploymentInitializeOptions deploymentInitializeOptions)
+   at Microsoft.Windows.ApplicationModel.WindowsAppRuntime.DeploymentManagerCS.AutoInitialize.AccessWindowsAppSDK()
+   at .cctor()
